@@ -34,15 +34,32 @@ SSO_APP=games            # this app's slug in the SSO registry
 
 `ALLOWED_EMAILS=*` admits any verified Google account — only the SSO itself uses that, because it decides access *after* login from its registry.
 
-**Sessions that survive a redeploy (v0.5):** set `SESSION_STORE_PATH=/data/<app>-sessions.db` and sessions (plus OAuth state) live in a SQLite table instead of process memory. The SSO uses it so a rebuild of auth.extensive.cloud no longer signs the family out.
+**Sessions that survive a redeploy (v0.5):** see [Persistent sessions](#persistent-sessions-sqlite) below. The SSO uses it so a rebuild of auth.extensive.cloud no longer signs the family out.
 
 **No Sign-in page at all (v0.4):** call `sso_auto_login(cfg, request)` first thing in the app's `/login` route and return its response when it isn't `None`. A browser is sent straight into the SSO handshake (silent when an SSO session exists; straight to Google otherwise); monitors and scripts still get the page; `/login?signed_out=1` renders the page so a logout doesn't bounce you back in. In SSO mode `/auth/logout` ends the SSO session too and lands on `/login?signed_out=1`.
 
 ## What it deliberately doesn't do
 
 - **No login page.** Apps own their own login HTML/CSS. The package only handles the OAuth handshake.
-- **No DB.** Sessions live in a process-local dict on the `AuthConfig` instance. Single-worker uvicorn deployments — which every extensive-* app uses — don't need anything more.
-- **No multi-process session sharing.** Swap the in-memory store for Redis/sqlite if you scale out.
+- **No DB by default.** Sessions live in a process-local dict on the `AuthConfig` instance unless the app opts into the SQLite store below. Without it, every restart or redeploy signs everyone out.
+
+## Persistent sessions (SQLite)
+
+Opt-in. Point `SESSION_STORE_PATH` at a file in the app's data volume and bump the pin to `v0.5.1` or later:
+
+```
+SESSION_STORE_PATH=/data/<app>-sessions.db
+```
+
+or in code, `AuthConfig(..., session_store_path="/data/<app>-sessions.db")` (set it on the config before the first request).
+
+- Sessions and OAuth state then live in one `sessions` table in that file and survive restarts, redeploys and a second process on the same file. The public API and the cookie are unchanged.
+- The table holds `sha256(session id)`, never the raw id. The cookie still carries the signed id, so the file alone (or a backup of it) can't sign anyone in.
+- Expiry is enforced on read (an expired row is refused and deleted), expired rows are pruned when the store opens and every 10 minutes after, and `/auth/logout` deletes the row.
+- WAL mode, a 5-second busy timeout, and one short-lived connection per call under a lock: safe for the single uvicorn worker plus FastAPI's threadpool.
+- Sessions are disposable: losing the file just signs people out once. There's no need to add it to a backup list.
+- Upgrading from 0.5.0: rows 0.5.0 wrote with raw ids are re-keyed to hashes the first time 0.5.1 opens the file, so nobody is signed out by the upgrade.
+- Leaving `SESSION_STORE_PATH` unset keeps the in-memory default exactly as before.
 
 ## Quick start
 
@@ -74,6 +91,7 @@ def me(user: dict = Depends(require_user(cfg))):
 | `SESSION_TTL_DAYS` | optional | Default 14 |
 | `ROOT_PATH` | optional | Sub-path the app is mounted under (e.g. `/lpc`). Used to build redirects after login/logout. |
 | `COOKIE_SECURE` | optional | Set `false` ONLY for local-HTTP development |
+| `SESSION_STORE_PATH` | optional | A SQLite file (e.g. `/data/<app>-sessions.db`) => sessions survive restarts. Empty = in memory. |
 
 For multi-app processes, `from_env(prefix="LPC_")` reads `LPC_GOOGLE_CLIENT_ID` etc.
 
