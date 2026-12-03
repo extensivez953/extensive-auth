@@ -9,16 +9,19 @@ Records live in a **store** chosen per AuthConfig:
   ``/data/extensive-sso-sessions.db``) and records live in a tiny SQLite
   table instead, so they survive restarts and redeploys. The fleet SSO uses
   this: without it every SSO rebuild put the Google chooser back in front of
-  everyone.
+  everyone. The table holds sha256(session id), never the raw id; expired
+  rows are refused on read and pruned; logout deletes the row.
 
 Multi-worker setups can share the SQLite store; the public API is the same.
 """
+import hashlib
 import json
 import logging
 import secrets
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -60,23 +63,69 @@ class _MemoryStore:
 
 
 class _SqliteStore:
-    """One table, records as JSON, expiry as an epoch column for cheap pruning."""
+    """One table, records as JSON, expiry as an epoch column for cheap pruning.
+
+    Keys are stored as ``sha256(key)`` hex, never raw: the session id is a
+    bearer secret (its signed form is the cookie), so a copied or backed-up
+    sessions file must not be enough to sign in as anyone. Rows written by
+    0.5.0 (raw keys) are re-keyed once on open, so upgrading signs nobody out.
+
+    Every call opens its own short-lived connection (WAL, 5 s busy timeout)
+    under a per-store lock, so it is safe from uvicorn's event loop, from the
+    threadpool FastAPI runs sync endpoints on, and from a second process.
+    """
+
+    _SCHEMA_VERSION = 1  # PRAGMA user_version: 0 = raw keys (0.5.0), 1 = hashed keys
 
     def __init__(self, path: str) -> None:
         self.path = path
         self._lock = threading.Lock()
-        Path(path).parent.mkdir(parents=True, exist_ok=True)
-        with self._conn() as c:
-            c.execute("PRAGMA journal_mode = WAL")
-            c.execute("CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, record TEXT NOT NULL, expires_at REAL NOT NULL)")
         self._last_prune = 0.0
+        Path(path).parent.mkdir(parents=True, exist_ok=True)
+        with self._lock, self._tx() as c:
+            if c.execute("PRAGMA journal_mode").fetchone()[0].lower() != "wal":
+                c.execute("PRAGMA journal_mode = WAL")  # persistent: only the first open switches it
+            c.execute("CREATE TABLE IF NOT EXISTS sessions (key TEXT PRIMARY KEY, record TEXT NOT NULL, expires_at REAL NOT NULL)")
+            c.execute("CREATE INDEX IF NOT EXISTS sessions_expires_at ON sessions (expires_at)")
+            if c.execute("PRAGMA user_version").fetchone()[0] < self._SCHEMA_VERSION:
+                self._rekey_raw_rows(c)
+                c.execute(f"PRAGMA user_version = {self._SCHEMA_VERSION}")
+            self._prune(c)
 
-    def _conn(self) -> sqlite3.Connection:
-        return sqlite3.connect(self.path, timeout=5)
+    @staticmethod
+    def _hash(key: str) -> str:
+        return hashlib.sha256(key.encode("utf-8")).hexdigest()
+
+    @contextmanager
+    def _tx(self):
+        conn = sqlite3.connect(self.path, timeout=5, check_same_thread=False)
+        try:
+            conn.execute("PRAGMA busy_timeout = 5000")
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _rekey_raw_rows(self, c: sqlite3.Connection) -> None:
+        for key, record, expires_at in c.execute("SELECT key, record, expires_at FROM sessions").fetchall():
+            c.execute("DELETE FROM sessions WHERE key = ?", (key,))
+            c.execute("INSERT OR REPLACE INTO sessions (key, record, expires_at) VALUES (?, ?, ?)",
+                      (self._hash(key), record, expires_at))
+
+    def _prune(self, c: sqlite3.Connection) -> None:
+        c.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
+        self._last_prune = time.time()
 
     def get(self, key: str) -> dict | None:
-        with self._lock, self._conn() as c:
-            row = c.execute("SELECT record, expires_at FROM sessions WHERE key = ?", (key,)).fetchone()
+        hkey = self._hash(key)
+        with self._lock, self._tx() as c:
+            row = c.execute("SELECT record, expires_at FROM sessions WHERE key = ?", (hkey,)).fetchone()
+            if row and row[1] < time.time():  # expired: refuse it and drop the row
+                c.execute("DELETE FROM sessions WHERE key = ?", (hkey,))
+                row = None
         if not row:
             return None
         record = json.loads(row[0])
@@ -86,19 +135,19 @@ class _SqliteStore:
     def put(self, key: str, record: dict) -> None:
         exp: datetime = record["expires_at"]
         body = {k: v for k, v in record.items() if k != "expires_at"}
-        with self._lock, self._conn() as c:
+        with self._lock, self._tx() as c:
             c.execute("INSERT OR REPLACE INTO sessions (key, record, expires_at) VALUES (?, ?, ?)",
-                      (key, json.dumps(body), exp.timestamp()))
+                      (self._hash(key), json.dumps(body), exp.timestamp()))
             if time.time() - self._last_prune > 600:
-                c.execute("DELETE FROM sessions WHERE expires_at < ?", (time.time(),))
-                self._last_prune = time.time()
+                self._prune(c)
 
     def delete(self, key: str) -> None:
-        with self._lock, self._conn() as c:
-            c.execute("DELETE FROM sessions WHERE key = ?", (key,))
+        with self._lock, self._tx() as c:
+            c.execute("DELETE FROM sessions WHERE key = ?", (self._hash(key),))
 
 
 _sqlite_stores: dict[str, _SqliteStore] = {}
+_sqlite_stores_lock = threading.Lock()
 
 
 def _store(cfg: AuthConfig):
@@ -107,8 +156,12 @@ def _store(cfg: AuthConfig):
         return _MemoryStore(cfg._sessions)
     store = _sqlite_stores.get(path)
     if store is None:
-        store = _sqlite_stores[path] = _SqliteStore(path)
-        log.info("[extensive_auth] sessions persisted in %s", path)
+        # One store (and one lock) per file, even when the first requests race.
+        with _sqlite_stores_lock:
+            store = _sqlite_stores.get(path)
+            if store is None:
+                store = _sqlite_stores[path] = _SqliteStore(path)
+                log.info("[extensive_auth] sessions persisted in %s", path)
     return store
 
 
